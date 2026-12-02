@@ -10,7 +10,7 @@ A [Rex](https://www.superlogical.com/rex) Lua script that adds **New Session in 
 
 4. **Pick what to open there**: Claude Code, a plain terminal, or another agent. The first in your list is the default, so Return picks it.
 
-Rex then opens a session in that folder. **Remove Project from List…** forgets a project without touching its folder.
+Rex then opens a session in that folder. If the session it opened there last time is still open, it adds a tab to that session instead, so each checkout keeps one session however often you open it. **Remove Project from List…** forgets a project without touching its folder.
 
 ## Install
 
@@ -42,7 +42,7 @@ require("projects").setup{
 
 `REX_WORKTREES` and `REX_PROJECTS` set the worktree folder and one scan root when `setup` doesn't.
 
-The project list and each project's last choice are kept in `projects.json` under your config folder (`$XDG_CONFIG_HOME/rex`, `~/.config/rex`, or `%APPDATA%\rex` on Windows).
+The project list, each project's last choice and the session opened for each folder are kept in `projects.json` under your config folder (`$XDG_CONFIG_HOME/rex`, `~/.config/rex`, or `%APPDATA%\rex` on Windows).
 
 ## What it needs
 

@@ -71,6 +71,8 @@ end
 -- The scripted answers rex.ui gives, in order, and what it was asked.
 local answers, asked, actions, binds, calls, queued = {}, {}, {}, {}, {}, {}
 local function answer(x) answers[#answers + 1] = x end
+-- The sessions session.list reports as open.
+local live = {}
 
 rex = {
   json = json,
@@ -104,7 +106,14 @@ rex = {
     end,
   },
   layout = { block = function(t) return t end },
-  call = function(method, args) calls[#calls + 1] = { method, args }; return { session_id = "s1" } end,
+  -- session.list answers from live and is not recorded, so calls holds
+  -- only what the script made.
+  call = function(method, args)
+    if method == "session.list" then return { sessions = live } end
+    calls[#calls + 1] = { method, args }
+    if method == "session.new_window" then return { window_id = "w2" } end
+    return { session_id = "s1" }
+  end,
   client = { queue = function(m, a) queued[#queued + 1] = { m, a } end },
 }
 
@@ -136,7 +145,7 @@ assert(binds["alt+cmd+n"] == nil and binds["ctrl+alt+p"] == "new_project_session
 local n = 0
 local function test(name, fn)
   n = n + 1
-  asked, calls, queued = {}, {}, {}
+  asked, calls, queued, live = {}, {}, {}, {}
   local ok, err = pcall(fn)
   print((ok and "ok   " or "FAIL ") .. name .. (ok and "" or ("\n     " .. tostring(err))))
   if not ok then os.exit(1) end
@@ -302,6 +311,26 @@ test("opening a session records a use", function()
   answers = { "my-app", "Current checkout" }
   I.run({})
   assert(I.load_state().uses[repo].count == before + 1)
+end)
+
+test("a folder whose session is still open gets a new tab there", function()
+  answers = { "my-app", "Current checkout", "Claude Code" }
+  I.run({})
+  assert(calls[1][1] == "session.create" and I.load_state().sessions[repo] == "s1")
+  calls, queued = {}, {}
+  live = { { session_id = "s1", label = "renamed" } }
+  answers = { "my-app", "Current checkout", "Terminal" }
+  I.run({})
+  assert(#calls == 1 and calls[1][1] == "session.new_window", "tab added: " .. tostring(calls[1] and calls[1][1]))
+  assert(calls[1][2].session_id == "s1" and calls[1][2].layout.options.cwd == repo)
+  assert(queued[1][2].session_id == "s1" and queued[1][2].window_id == "w2", "tab shown")
+  -- Once the session is closed, the folder gets a new one.
+  calls, live = {}, {}
+  answers = { "my-app", "Current checkout", "Claude Code" }
+  I.run({})
+  assert(calls[1][1] == "session.create")
+  I.reset()
+  assert(I.load_state().sessions[repo] == "s1", "session persisted")
 end)
 
 test("base rows lead with the current branch and skip duplicates", function()

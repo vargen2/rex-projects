@@ -159,7 +159,7 @@ local warned_memory_only = false
 -- file is an empty state: a corrupt list must never stop a session starting.
 local function load_state()
   if state ~= nil then return state end
-  state = { projects = {}, last = {}, uses = {} }
+  state = { projects = {}, last = {}, uses = {}, sessions = {} }
   local path = state_path()
   if io == nil or io.open == nil or path == nil then return state end
   local file = io.open(path, "r")
@@ -185,6 +185,11 @@ local function load_state()
           and type(v.count) == "number" and type(v.at) == "number" then
           state.uses[k] = { count = v.count, at = v.at }
         end
+      end
+    end
+    if type(decoded.sessions) == "table" then
+      for k, v in pairs(decoded.sessions) do
+        if type(k) == "string" and type(v) == "string" then state.sessions[k] = v end
       end
     end
   end
@@ -217,7 +222,9 @@ local function save_state()
     rex.log("warn", "projects: cannot save " .. path .. ": " .. tostring(err))
     return
   end
-  file:write(rex.json.encode({ projects = state.projects, last = state.last, uses = state.uses }))
+  file:write(rex.json.encode({
+    projects = state.projects, last = state.last, uses = state.uses, sessions = state.sessions,
+  }))
   file:close()
 end
 
@@ -657,6 +664,21 @@ end
 -- The action
 ---------------------------------------------------------------------------
 
+-- live_session returns the session last opened for dir while it is still
+-- open. One closed since is forgotten; a failed lookup forgets nothing.
+local function live_session(dir)
+  local s = load_state()
+  local id = s.sessions[dir]
+  if id == nil then return nil end
+  local list = rex.call("session.list", {})
+  if list == nil then return nil end
+  for _, x in ipairs(list.sessions or {}) do
+    if x.session_id == id then return id end
+  end
+  s.sessions[dir] = nil
+  return nil
+end
+
 -- fail raises a one-line error that names the action.
 local function fail(message)
   error("new_project_session: " .. tostring(message), 0)
@@ -769,24 +791,38 @@ local function run(ctx)
     options.initial_input = agent.command .. "\n"
   end
 
-  -- A window in the API is a tab in the app.
-  local session, failed = rex.call("session.create", {
-    label = label,
-    initial_windows = { {
-      window_label = (agent and agent.command) and agent.id or "shell",
-      layout = rex.layout.block{
-        flavor = "com.superlogical.terminal.shell",
-        options = options,
-      },
-    } },
-  })
-  if session == nil then error(failed, 0) end
+  -- A window in the API is a tab in the app. A folder that still has the
+  -- session this opened for it gets a new tab there, so each checkout keeps
+  -- one session.
+  local window_label = (agent and agent.command) and agent.id or "shell"
+  local layout = rex.layout.block{
+    flavor = "com.superlogical.terminal.shell",
+    options = options,
+  }
+  local session_id, window_id = live_session(dir), nil
+  if session_id ~= nil then
+    local window, failed = rex.call("session.new_window", {
+      session_id = session_id,
+      window_label = window_label,
+      layout = layout,
+    })
+    if window == nil then error(failed, 0) end
+    window_id = window.window_id
+  else
+    local session, failed = rex.call("session.create", {
+      label = label,
+      initial_windows = { { window_label = window_label, layout = layout } },
+    })
+    if session == nil then error(failed, 0) end
+    session_id = session.session_id
+    load_state().sessions[dir] = session_id
+  end
 
   record_use(project)
   save_state()
 
-  -- Creating a session does not show it. Ask the app to switch to it.
-  rex.client.queue("session.select", { session_id = session.session_id })
+  -- Creating a session or a tab does not show it. Ask the app to switch.
+  rex.client.queue("session.select", { session_id = session_id, window_id = window_id })
 end
 
 -- remove_run is the body of Remove Project from List….
