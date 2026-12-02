@@ -5,8 +5,11 @@
 --   2. Pick where to work: the current checkout, a worktree the project
 --      already has, or a new worktree.
 --   3. For a new worktree, name its branch and pick what to start from.
--- Then Rex opens a session in that folder. The last choice for each project
--- is listed first next time.
+--   4. Pick what to open there: Claude Code, a plain terminal, or another
+--      agent. The first in the list is the default, so Return picks it.
+-- Then Rex opens a session in that folder. Projects you open often and
+-- lately are listed first, and the last choice for each project is listed
+-- first next time.
 --
 -- Install: put this file next to init.lua and add to init.lua
 --
@@ -19,6 +22,12 @@
 --       worktrees = "~/.rex/worktrees", -- where new worktrees are made
 --       roots     = { "~/Code" },       -- folders whose repositories are
 --                                       -- listed without being added
+--       agents    = {                   -- what step 4 offers, default first;
+--         { id = "claude", title = "Claude Code", command = "claude" },
+--         { id = "shell",  title = "Terminal" }, -- no command: a plain shell
+--       },
+--       ask_agent = true,               -- false skips step 4 and opens the
+--                                       -- first agent
 --     }
 --
 -- Written for Lua 5.1 (what Rex embeds) and for init.lua, which runs
@@ -44,6 +53,14 @@ local config = {
   worktrees = nil, -- nil means <home>/.rex/worktrees
   roots = {},
   state_file = nil, -- nil means <config dir>/rex/projects.json
+  -- What a new session runs, default first. command is typed into the
+  -- session's shell, so the shell's PATH and setup apply and the shell stays
+  -- when the program exits. No command means a plain shell.
+  agents = {
+    { id = "claude", title = "Claude Code", command = "claude" },
+    { id = "shell", title = "Terminal" },
+  },
+  ask_agent = true,
 }
 
 -- The key that is bound now, so that setup can move it.
@@ -116,8 +133,10 @@ end
 -- State: the project list and each project's last choice
 ---------------------------------------------------------------------------
 
--- state is { projects = { path, ... }, last = { [path] = choice } }, where a
--- choice is "current", a worktree's folder, or "new".
+-- state is { projects = { path, ... }, last = { [path] = choice },
+-- uses = { [path] = { count = n, at = seconds } } }, where a choice is
+-- "current", a worktree's folder, or "new", and uses counts the sessions
+-- opened in each project and when the last one was.
 local state = nil
 
 -- state_path returns where the state is kept, or nil when there is nowhere.
@@ -140,7 +159,7 @@ local warned_memory_only = false
 -- file is an empty state: a corrupt list must never stop a session starting.
 local function load_state()
   if state ~= nil then return state end
-  state = { projects = {}, last = {} }
+  state = { projects = {}, last = {}, uses = {} }
   local path = state_path()
   if io == nil or io.open == nil or path == nil then return state end
   local file = io.open(path, "r")
@@ -158,6 +177,14 @@ local function load_state()
     if type(decoded.last) == "table" then
       for k, v in pairs(decoded.last) do
         if type(k) == "string" and type(v) == "string" then state.last[k] = v end
+      end
+    end
+    if type(decoded.uses) == "table" then
+      for k, v in pairs(decoded.uses) do
+        if type(k) == "string" and type(v) == "table"
+          and type(v.count) == "number" and type(v.at) == "number" then
+          state.uses[k] = { count = v.count, at = v.at }
+        end
       end
     end
   end
@@ -190,7 +217,7 @@ local function save_state()
     rex.log("warn", "projects: cannot save " .. path .. ": " .. tostring(err))
     return
   end
-  file:write(rex.json.encode({ projects = state.projects, last = state.last }))
+  file:write(rex.json.encode({ projects = state.projects, last = state.last, uses = state.uses }))
   file:close()
 end
 
@@ -320,9 +347,37 @@ local function scan()
   return found
 end
 
+-- now returns the time in seconds, or 0 when this script has no os library.
+local function now()
+  if os == nil or os.time == nil then return 0 end
+  return os.time()
+end
+
+-- frecency scores a project by how often and how lately sessions were opened
+-- in it, the way zoxide ranks folders: each use counts 4 within the hour, 2
+-- within the day, 1 within the week, and 1/4 after that. Never opened is 0.
+local function frecency(path, at)
+  local use = load_state().uses[path]
+  if use == nil then return 0 end
+  local age = (at or now()) - use.at
+  local weight
+  if age < 3600 then weight = 4
+  elseif age < 86400 then weight = 2
+  elseif age < 604800 then weight = 1
+  else weight = 0.25 end
+  return use.count * weight
+end
+
+-- record_use counts one more session opened in path, now.
+local function record_use(path)
+  local uses = load_state().uses
+  local use = uses[path] or { count = 0, at = 0 }
+  uses[path] = { count = use.count + 1, at = now() }
+end
+
 -- project_rows returns the rows of the project picker: the added projects
--- and the scanned ones with the most recently used first, then the row that
--- adds a project.
+-- and the scanned ones, the most used first (see frecency) and the rest by
+-- name, then the row that adds a project.
 local ADD_PROJECT = "\0add"
 local function project_rows()
   local s = load_state()
@@ -333,8 +388,14 @@ local function project_rows()
   for _, p in ipairs(scan()) do
     if not seen[p] then seen[p] = true; paths[#paths + 1] = p end
   end
+  local t = now()
+  local score = {}
+  for _, p in ipairs(paths) do score[p] = frecency(p, t) end
   table.sort(paths, function(a, b)
-    return basename(a):lower() < basename(b):lower()
+    if score[a] ~= score[b] then return score[a] > score[b] end
+    local na, nb = basename(a):lower(), basename(b):lower()
+    if na ~= nb then return na < nb end
+    return a < b
   end)
   local rows = {}
   for _, p in ipairs(paths) do
@@ -566,6 +627,33 @@ local function add_worktree(project, branch, base)
 end
 
 ---------------------------------------------------------------------------
+-- Agents
+---------------------------------------------------------------------------
+
+-- agent_rows returns the rows of the "open with" picker, in config order, so
+-- the first agent is the default.
+local function agent_rows()
+  local rows = {}
+  for _, a in ipairs(config.agents) do
+    rows[#rows + 1] = {
+      id = a.id,
+      title = a.title or a.id,
+      subtitle = a.command or "shell",
+      icon = a.icon or (a.command and "code" or "terminal"),
+    }
+  end
+  return rows
+end
+
+-- find_agent returns the agent with id, or nil.
+local function find_agent(id)
+  for _, a in ipairs(config.agents) do
+    if a.id == id then return a end
+  end
+  return nil
+end
+
+---------------------------------------------------------------------------
 -- The action
 ---------------------------------------------------------------------------
 
@@ -663,18 +751,39 @@ local function run(ctx)
   load_state().last[project] = remembered
   save_state()
 
+  -- 4. What to open there.
+  local agent = config.agents[1]
+  if config.ask_agent and #config.agents > 1 then
+    local id
+    id, why = rex.ui.pick{
+      title = label,
+      placeholder = "Open with",
+      items = agent_rows(),
+    }
+    if id == nil then return stop(why) end
+    agent = find_agent(id)
+  end
+
+  local options = { cwd = dir }
+  if agent and agent.command then
+    options.initial_input = agent.command .. "\n"
+  end
+
   -- A window in the API is a tab in the app.
   local session, failed = rex.call("session.create", {
     label = label,
     initial_windows = { {
-      window_label = "shell",
+      window_label = (agent and agent.command) and agent.id or "shell",
       layout = rex.layout.block{
         flavor = "com.superlogical.terminal.shell",
-        options = { cwd = dir },
+        options = options,
       },
     } },
   })
   if session == nil then error(failed, 0) end
+
+  record_use(project)
+  save_state()
 
   -- Creating a session does not show it. Ask the app to switch to it.
   rex.client.queue("session.select", { session_id = session.session_id })
@@ -742,6 +851,8 @@ function M.setup(opts)
   if opts.worktrees ~= nil then config.worktrees = opts.worktrees end
   if opts.roots ~= nil then config.roots = opts.roots end
   if opts.state_file ~= nil then config.state_file = opts.state_file; state = nil end
+  if opts.agents ~= nil then config.agents = opts.agents end
+  if opts.ask_agent ~= nil then config.ask_agent = opts.ask_agent end
   if opts.key ~= nil then bind_key(opts.key) end
   return M
 end
@@ -754,6 +865,8 @@ M._internal = {
   load_state = load_state, save_state = save_state, worktrees = worktrees,
   checkout_rows = checkout_rows, base_rows = base_rows, add_worktree = add_worktree,
   project_rows = project_rows, valid_branch_name = valid_branch_name,
+  agent_rows = agent_rows, find_agent = find_agent,
+  frecency = frecency, record_use = record_use,
   run = run, config = config, subfolders = subfolders, parent_of = parent_of, is_folder = is_folder,
   reset = function() state = nil end,
 }

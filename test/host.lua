@@ -26,5 +26,10 @@ assert(#I.subfolders(dir) >= 2)
 assert(I.base_rows(dir .. "/repo")[1].id == "main")
 I.load_state().projects[1] = dir .. "/repo"; I.save_state(); I.reset()
 assert(I.load_state().projects[1] == dir .. "/repo", "state round trip")
+local agents = I.agent_rows()
+assert(agents[1].id == "claude" and agents[2].id == "shell", "default agents, Claude first")
+P.setup{ agents = { { id = "agy", title = "Antigravity", command = "agy" }, { id = "shell", title = "Terminal" } } }
+assert(I.agent_rows()[1].id == "agy" and I.find_agent("agy").command == "agy", "agents from setup")
+assert(I.find_agent("nope") == nil)
 run("rm", "-rf", dir)
 return "host ok"

@@ -49,6 +49,10 @@ function json.decode(s)
         local d = s:sub(pos, pos); pos = pos + 1
         if d == "]" then return list end
       end
+    elseif c:match("[%-%d]") then
+      local num = s:match("^-?%d+%.?%d*[eE]?[-+]?%d*", pos)
+      pos = pos + #num
+      return tonumber(num)
     elseif c == "{" then
       local obj = {}; pos = pos + 1; ws()
       if s:sub(pos, pos) == "}" then pos = pos + 1 return obj end
@@ -146,7 +150,7 @@ test("path helpers", function()
 end)
 
 test("add a project, then it is listed and persisted", function()
-  answers = { "Add project…", { text = repo }, "Current checkout" }
+  answers = { "Add project…", { text = repo }, "Current checkout", "Claude Code" }
   I.run({})
   assert(#calls == 1, "session created")
   assert(calls[1][2].initial_windows[1].layout.options.cwd == repo, "cwd is the repo")
@@ -159,7 +163,7 @@ test("add a project, then it is listed and persisted", function()
 end)
 
 test("a folder that is not a repository still starts a session", function()
-  answers = { "Add project…", { text = tmp .. "/plain" }, "Add plain", "Current folder" }
+  answers = { "Add project…", { text = tmp .. "/plain" }, "Add plain", "Current folder", "Claude Code" }
   I.run({})
   assert(calls[1][2].initial_windows[1].layout.options.cwd == tmp .. "/plain")
 end)
@@ -181,7 +185,7 @@ test("the browser lists folders alike, and Return on one adds it", function()
   for _, r in ipairs(page.items) do if r.title == "my-app" then row = r end end
   assert(row and row.icon == "folder" and row.detail == nil, "every folder looks alike")
   -- Choose the repository: it is added and the flow moves on to the checkout.
-  answers = { "Add project…", { text = tmp .. "/code" }, "my-app", "Current checkout" }
+  answers = { "Add project…", { text = tmp .. "/code" }, "my-app", "Current checkout", "Claude Code" }
   asked, calls = {}, {}
   I.run({})
   assert(calls[1][2].initial_windows[1].layout.options.cwd == repo)
@@ -197,7 +201,7 @@ test("Return on a plain folder opens it and .. goes back up", function()
 end)
 
 test("new worktree from a base creates branch, folder and session", function()
-  answers = { "my-app", "New worktree…", "feat/login", "main" }
+  answers = { "my-app", "New worktree…", "feat/login", "main", "Claude Code" }
   I.run({})
   local want = tmp .. "/wt/my-app/feat-login"
   assert(calls[1][2].initial_windows[1].layout.options.cwd == want, tostring(calls[1][2].initial_windows[1].layout.options.cwd))
@@ -208,18 +212,96 @@ test("new worktree from a base creates branch, folder and session", function()
 end)
 
 test("an existing branch needs no base prompt", function()
-  answers = { "my-app", "New worktree…", "feature-x" }
+  answers = { "my-app", "New worktree…", "feature-x", "Claude Code" }
   I.run({})
-  assert(#asked == 3, "project, checkout, name only; got " .. #asked)
+  assert(#asked == 4, "project, checkout, name, agent only; got " .. #asked)
   assert(#calls == 1)
 end)
 
 test("existing worktrees are listed and the last choice comes first", function()
   local rows = I.checkout_rows(repo)
   assert(rows[1].title == "feature-x", "last used first: " .. rows[1].title)
-  answers = { "my-app", "feat/login" }
+  answers = { "my-app", "feat/login", "Claude Code" }
   I.run({})
   assert(calls[1][2].label == "my-app · feat/login")
+end)
+
+test("the agent step offers Claude first and types its command", function()
+  answers = { "my-app", "Current checkout", "Claude Code" }
+  I.run({})
+  local agent_step = asked[#asked]
+  assert(agent_step.placeholder == "Open with")
+  assert(agent_step.items[1].id == "claude", "Claude is the default")
+  local w = calls[1][2].initial_windows[1]
+  assert(w.layout.options.initial_input == "claude\n", tostring(w.layout.options.initial_input))
+  assert(w.window_label == "claude")
+end)
+
+test("Terminal opens a plain shell", function()
+  answers = { "my-app", "Current checkout", "Terminal" }
+  I.run({})
+  local w = calls[1][2].initial_windows[1]
+  assert(w.layout.options.initial_input == nil and w.window_label == "shell")
+end)
+
+test("agents come from setup, and ask_agent = false opens the first", function()
+  P.setup{ agents = {
+    { id = "agy", title = "Antigravity", command = "agy" },
+    { id = "shell", title = "Terminal" },
+  } }
+  answers = { "my-app", "Current checkout", "Antigravity" }
+  I.run({})
+  assert(calls[1][2].initial_windows[1].layout.options.initial_input == "agy\n")
+  P.setup{ ask_agent = false }
+  asked, calls = {}, {}
+  answers = { "my-app", "Current checkout" }
+  I.run({})
+  assert(#asked == 2, "no agent step")
+  assert(calls[1][2].initial_windows[1].layout.options.initial_input == "agy\n")
+  P.setup{ ask_agent = true, agents = {
+    { id = "claude", title = "Claude Code", command = "claude" },
+    { id = "shell", title = "Terminal" },
+  } }
+end)
+
+test("cancelling the agent step creates nothing", function()
+  answers = { "my-app", "Current checkout" }
+  I.run({})
+  assert(#calls == 0)
+end)
+
+test("projects opened more often and more lately are listed first", function()
+  local other = tmp .. "/code/aaa-other"
+  os.execute("mkdir -p " .. sh(other))
+  git(other, "init", "-q", "-b", "main")
+  I.load_state().projects[#I.load_state().projects + 1] = other
+  -- my-app has sessions from the tests above; aaa-other sorts first by name
+  -- but has none, so my-app leads.
+  local rows = I.project_rows()
+  assert(rows[1].title == "my-app", "used first: " .. rows[1].title)
+  -- Opening aaa-other more often than my-app moves it up.
+  local uses = I.load_state().uses
+  uses[repo] = { count = 2, at = os.time() - 2 * 86400 }      -- 2 x 1
+  uses[other] = { count = 1, at = os.time() }                  -- 1 x 4
+  rows = I.project_rows()
+  assert(rows[1].title == "aaa-other", "frecent first: " .. rows[1].title)
+  -- An old habit fades: 8 uses a month ago (8 x 1/4 = 2) lose to 1 today.
+  uses[repo] = { count = 8, at = os.time() - 30 * 86400 }
+  assert(I.frecency(repo) < I.frecency(other))
+  -- Uses survive a save and load.
+  I.save_state(); I.reset()
+  assert(I.load_state().uses[other].count == 1, "uses persisted")
+end)
+
+test("opening a session records a use", function()
+  local before = (I.load_state().uses[repo] or { count = 0 }).count
+  answers = { "my-app", "Current checkout", "Terminal" }
+  I.run({})
+  assert(I.load_state().uses[repo].count == before + 1)
+  -- Cancelling records nothing.
+  answers = { "my-app", "Current checkout" }
+  I.run({})
+  assert(I.load_state().uses[repo].count == before + 1)
 end)
 
 test("base rows lead with the current branch and skip duplicates", function()
