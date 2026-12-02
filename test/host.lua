@@ -31,5 +31,14 @@ assert(agents[1].id == "claude" and agents[2].id == "shell", "default agents, Cl
 P.setup{ agents = { { id = "agy", title = "Antigravity", command = "agy" }, { id = "shell", title = "Terminal" } } }
 assert(I.agent_rows()[1].id == "agy" and I.find_agent("agy").command == "agy", "agents from setup")
 assert(I.find_agent("nope") == nil)
+-- The worktree-script helpers, whose gsubs are the kind that once panicked here.
+assert(I.shell_quote("it's") == "'it'\\''s'", "shell_quote: " .. I.shell_quote("it's"))
+assert(I.script_dir("/p", { dir = ".claude/worktrees/{name}" }, "login") == "/p/.claude/worktrees/login")
+assert(I.valid_script_name("login-2") and not I.valid_script_name("feat/login"))
+run("mkdir", "-p", dir .. "/repo/scripts")
+run("sh", "-c", "printf '#!/bin/sh\\n' > '" .. dir .. "/repo/scripts/up.sh' && chmod +x '" .. dir .. "/repo/scripts/up.sh'")
+P.setup{ worktree_scripts = { { script = "scripts/up.sh", dir = "t/{name}" } } }
+assert(I.worktree_script(dir .. "/repo").script == "scripts/up.sh", "script found")
+P.setup{ worktree_scripts = {} }
 run("rm", "-rf", dir)
 return "host ok"

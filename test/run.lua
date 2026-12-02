@@ -333,6 +333,52 @@ test("a folder whose session is still open gets a new tab there", function()
   assert(I.load_state().sessions[repo] == "s1", "session persisted")
 end)
 
+test("a project's worktree script makes the worktree in the session", function()
+  os.execute("mkdir -p " .. sh(repo .. "/scripts"))
+  local f = io.open(repo .. "/scripts/wt-up.sh", "w"); f:write("#!/bin/sh\n"); f:close()
+  os.execute("chmod +x " .. sh(repo .. "/scripts/wt-up.sh"))
+  P.setup{ worktree_scripts = {
+    { script = "scripts/missing.sh", dir = "nowhere/{name}" },
+    { script = "scripts/wt-up.sh", dir = ".trees/{name}" },
+  } }
+  local trees_before = #I.worktrees(repo)
+  -- The script's default base: no base argument.
+  answers ={ "my-app", "New worktree…", "login", "Script default", "Claude Code" }
+  I.run({})
+  local tree = repo .. "/.trees/login"
+  local w = calls[1][2].initial_windows[1]
+  assert(w.layout.options.cwd == repo, "runs in the project: " .. tostring(w.layout.options.cwd))
+  assert(w.layout.options.initial_input == "./scripts/wt-up.sh 'login' && cd '" .. tree .. "' && claude\n",
+    tostring(w.layout.options.initial_input))
+  assert(calls[1][2].label == "my-app · login")
+  assert(asked[3].placeholder:find("scripts/wt-up.sh", 1, true), "the name prompt names the script")
+  assert(I.load_state().last[repo] == tree and I.load_state().sessions[tree] == "s1", "remembered as the tree")
+  assert(#I.worktrees(repo) == trees_before, "git worktree add was not run")
+
+  -- A chosen base is passed on; a plain shell gets no agent command.
+  asked, calls = {}, {}
+  answers = { "my-app", "New worktree…", "other", "main", "Terminal" }
+  I.run({})
+  assert(calls[1][2].initial_windows[1].layout.options.initial_input ==
+    "./scripts/wt-up.sh 'other' 'main' && cd '" .. repo .. "/.trees/other'\n")
+
+  -- A name the script could not take is refused before anything is made.
+  asked, calls = {}, {}
+  answers = { "my-app", "New worktree…", "feat/login" }
+  I.run({})
+  assert(#calls == 0)
+
+  -- A worktree that is already there skips the base prompt.
+  os.execute("mkdir -p " .. sh(repo .. "/.trees/there"))
+  asked, calls = {}, {}
+  answers = { "my-app", "New worktree…", "there", "Claude Code" }
+  I.run({})
+  assert(#asked == 4, "project, checkout, name, agent only; got " .. #asked)
+
+  P.setup{ worktree_scripts = {} }
+  os.execute("rm -rf " .. sh(repo .. "/scripts") .. " " .. sh(repo .. "/.trees"))
+end)
+
 test("base rows lead with the current branch and skip duplicates", function()
   local rows = I.base_rows(repo)
   assert(rows[1].id == "main")

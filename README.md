@@ -37,8 +37,13 @@ require("projects").setup{
     { id = "agy",    title = "Antigravity", command = "agy" },
   },
   ask_agent = true,               -- false skips step 4 and opens the first agent
+  worktree_scripts = {            -- repositories that make their own worktrees
+    { script = "scripts/worktree-up.sh", dir = ".claude/worktrees/{name}" },
+  },
 }
 ```
+
+**Worktree scripts.** When a project has a runnable file at one of the `worktree_scripts` paths, **New worktree…** asks for a name instead of a branch (letters, digits, `.`, `_`, `-`). It then offers **Script default** above the usual bases. The new session opens in the project and types `<script> <name> [<base>] && cd <dir> && <agent>`. The script makes the worktree, names its branch and installs whatever it installs, in plain sight in the terminal. The agent starts in `dir` (`{name}` is the name, relative to the project) only once the script succeeds. A `dir` that already exists skips the base prompt, and the script is run again on it. Projects without such a file keep the plain `git worktree add`.
 
 `REX_WORKTREES` and `REX_PROJECTS` set the worktree folder and one scan root when `setup` doesn't.
 

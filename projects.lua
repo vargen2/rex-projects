@@ -61,6 +61,11 @@ local config = {
     { id = "shell", title = "Terminal" },
   },
   ask_agent = true,
+  -- Repositories that make their own worktrees. When a project has a runnable
+  -- `script`, New worktree… asks for a name and types `script <name> [<base>]`
+  -- into the new session instead of running `git worktree add`, then starts
+  -- the agent in `dir` ({name} is the name), relative to the project.
+  worktree_scripts = {},
 }
 
 -- The key that is bound now, so that setup can move it.
@@ -616,6 +621,43 @@ local function base_rows(project)
   return rows
 end
 
+-- worktree_script returns the first configured worktree script that project
+-- has, or nil. Only a runnable file counts; Windows has no test -x, so there
+-- none does.
+local function worktree_script(project)
+  if is_windows then return nil end
+  for _, entry in ipairs(config.worktree_scripts or {}) do
+    local r = rex.exec({ "test", "-x", project .. "/" .. entry.script })
+    if r ~= nil and r.ok then return entry end
+  end
+  return nil
+end
+
+-- valid_script_name says whether name can be a script's worktree name. It
+-- ends up in a folder name and, for some scripts, in a cookie or a URL, so
+-- only the plainest names pass.
+local function valid_script_name(name)
+  return name:match("^[A-Za-z0-9][A-Za-z0-9._-]*$") ~= nil
+end
+
+-- shell_quote writes s as one word for the shell a command is typed into.
+-- The gsub goes into a local first: in Rex's own Lua a gsub call inside a
+-- ".." expression once panicked (see test/host.lua).
+local function shell_quote(s)
+  local escaped = s:gsub("'", "'\\''")
+  return "'" .. escaped .. "'"
+end
+
+-- script_dir returns the folder entry.dir names for a worktree called name.
+-- The name is plain (valid_script_name), so it is safe as a replacement.
+local function script_dir(project, entry, name)
+  local rel = entry.dir:gsub("{name}", name)
+  return project .. "/" .. rel
+end
+
+-- SCRIPT_DEFAULT is the base row that leaves the base to the script.
+local SCRIPT_DEFAULT = "\0default"
+
 -- add_worktree makes a worktree of project for branch, starting from base
 -- when the branch is new. It returns the folder, or nil and a message.
 local function add_worktree(project, branch, base)
@@ -720,7 +762,46 @@ local function run(ctx)
   if choice == nil then return stop(why) end
 
   local dir, label = project, name
-  if choice == NEW_WORKTREE then
+  -- What to type before the agent, and the folder to type it in, when that
+  -- is not dir: a worktree script runs in the project and makes dir itself.
+  local setup_input, cwd = nil, nil
+  local script = choice == NEW_WORKTREE and worktree_script(project) or nil
+  if script ~= nil then
+    -- 3. The name, then what it starts from. The script names the branch.
+    local wt_name
+    wt_name, why = rex.ui.input{
+      title = "New worktree in " .. name,
+      placeholder = "Worktree name (" .. script.script .. " makes it)",
+      confirm = "Create worktree",
+    }
+    if wt_name == nil then return stop(why) end
+    wt_name = trim(wt_name)
+    if wt_name == "" then return end
+    if not valid_script_name(wt_name) then
+      return stop("not a valid worktree name: " .. wt_name)
+    end
+    dir = script_dir(project, script, wt_name)
+    -- A worktree that is already there needs no base; the script re-reports it.
+    local base
+    if not is_folder(dir) then
+      local bases = base_rows(project)
+      table.insert(bases, 1, {
+        id = SCRIPT_DEFAULT, title = "Script default", subtitle = script.script .. " decides", icon = "branch",
+      })
+      base, why = rex.ui.pick{
+        title = "Start " .. wt_name .. " from",
+        placeholder = "Choose a base",
+        items = bases,
+      }
+      if base == nil then return stop(why) end
+      if base == SCRIPT_DEFAULT then base = nil end
+    end
+    setup_input = "./" .. script.script .. " " .. shell_quote(wt_name)
+      .. (base and (" " .. shell_quote(base)) or "")
+      .. " && cd " .. shell_quote(dir)
+    cwd = project
+    label = name .. " · " .. wt_name
+  elseif choice == NEW_WORKTREE then
     -- 3. The branch, then what it starts from.
     local branch
     branch, why = rex.ui.input{
@@ -786,9 +867,14 @@ local function run(ctx)
     agent = find_agent(id)
   end
 
-  local options = { cwd = dir }
-  if agent and agent.command then
-    options.initial_input = agent.command .. "\n"
+  local options = { cwd = cwd or dir }
+  local command = agent and agent.command or nil
+  if setup_input ~= nil then
+    -- The agent starts only once the script has made the worktree.
+    command = setup_input .. (command and (" && " .. command) or "")
+  end
+  if command then
+    options.initial_input = command .. "\n"
   end
 
   -- A window in the API is a tab in the app. A folder that still has the
@@ -889,6 +975,7 @@ function M.setup(opts)
   if opts.state_file ~= nil then config.state_file = opts.state_file; state = nil end
   if opts.agents ~= nil then config.agents = opts.agents end
   if opts.ask_agent ~= nil then config.ask_agent = opts.ask_agent end
+  if opts.worktree_scripts ~= nil then config.worktree_scripts = opts.worktree_scripts end
   if opts.key ~= nil then bind_key(opts.key) end
   return M
 end
@@ -902,6 +989,8 @@ M._internal = {
   checkout_rows = checkout_rows, base_rows = base_rows, add_worktree = add_worktree,
   project_rows = project_rows, valid_branch_name = valid_branch_name,
   agent_rows = agent_rows, find_agent = find_agent,
+  worktree_script = worktree_script, valid_script_name = valid_script_name,
+  shell_quote = shell_quote, script_dir = script_dir,
   frecency = frecency, record_use = record_use,
   run = run, config = config, subfolders = subfolders, parent_of = parent_of, is_folder = is_folder,
   reset = function() state = nil end,
